@@ -1,0 +1,199 @@
+name: Verificación de escritorio en Windows
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  descargar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    # GitHub limita la lectura de borradores a colaboradores con permiso de escritura.
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar y comprobar los instaladores exactos
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: leomobel/cooler-remote-updates
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$REPO"
+          mkdir -p packages/old packages/new
+          old=v0.3.9
+          if gh release view v0.3.10-verificacion --repo "$REPO" --json isDraft --jq '.isDraft' | grep -qx true; then
+            new=v0.3.10-verificacion
+          else
+            new=v0.3.10
+          fi
+          for pair in "old:$old" "new:$new"; do
+            dir="packages/${pair%%:*}"
+            gh release download "${pair#*:}" --repo "$REPO" --pattern '*-windows-x64-setup.exe' --dir "$dir"
+          done
+          gh release download "$new" --repo "$REPO" --pattern 'latest.json*' --dir packages/new
+          cd packages
+          cat > hashes.sha256 <<'HASHES'
+          b33c03c4fd159e0379f1c4165a0c22afc9a8bcf1d942f5b7262fe5be77154243  old/Remote-Device-windows-x64-setup.exe
+          02f20e5bd65b45cf65a275bf3fa06ca346a688cf49b1427714acf3c343507ca5  old/Remote-Server-windows-x64-setup.exe
+          HASHES
+          node <<'NODE' >> hashes.sha256
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const key = crypto.createPublicKey({format:'jwk',key:{kty:'OKP',crv:'Ed25519',x:Buffer.from('M+/q6lCQ6U/SueRcz4KrpRpFdiS23QGw7HKSpUn2dY8=','base64').toString('base64url')}});
+          const raw = fs.readFileSync('new/latest.json');
+          const sig = Buffer.from(fs.readFileSync('new/latest.json.sig','utf8').trim(),'base64');
+          if (!crypto.verify(null,raw,key,sig)) throw Error('La firma del proyecto no coincide');
+          const m = JSON.parse(raw);
+          if (m.version !== '0.3.10') throw Error('Versión incorrecta');
+          for (const [name, file] of [['Remote-Server',m.remoteServer.windows],['Remote-Device',m.remoteDevice.windows]]) {
+            const filename = name + '-windows-x64-setup.exe';
+            const url = 'https://github.com/leomobel/cooler-remote-updates/releases/download/v0.3.10/' + filename;
+            if (file.url !== url || fs.statSync('new/'+filename).size !== file.size || !/^[0-9a-f]{64}$/.test(file.sha256)) throw Error('Archivo incorrecto');
+            console.log(file.sha256 + '  new/' + filename);
+          }
+          NODE
+          sha256sum --strict --check hashes.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-verified-packages
+          path: packages/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+  probar:
+    needs: descargar
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        recorrido: [nueva, actualizar]
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-verified-packages
+          path: packages
+      - name: Instalar y abrir en Windows
+        shell: pwsh
+        env:
+          RECORRIDO: ${{ matrix.recorrido }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Resolve-Path packages).Path
+          foreach ($line in Get-Content "$root/hashes.sha256") {
+            $hash, $name = $line -split '  ', 2
+            if ((Get-FileHash "$root/$name").Hash -ne $hash) { throw "SHA-256 incorrecto en $name" }
+          }
+          $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Windows requiere un administrador para instalar Remote Device' }
+          $uac = Get-ItemPropertyValue 'HKLM:/SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System' EnableLUA
+          Write-Host "Windows: $([Environment]::OSVersion.VersionString). EnableLUA: $uac"
+          $viewerRoot = Join-Path $env:LOCALAPPDATA 'Programs\Remote Server QA'
+          $viewer = Join-Path $viewerRoot 'Remote Server.exe'
+          $profileFile = Join-Path $env:APPDATA 'Remote\remote.json'
+          $statePath = Join-Path $env:ProgramData 'RemoteDevice'
+          $marker = Join-Path $statePath 'release-test-data.txt'
+          $env:REMOTE_UPDATES_URL = 'http://127.0.0.1:19289/latest.json'
+          $http = Start-Process python -ArgumentList '-m http.server 19289 --bind 127.0.0.1' -WorkingDirectory "$root/new" -PassThru
+          function Install-Checked($file, $options) {
+            $process = Start-Process -FilePath $file -ArgumentList $options -PassThru
+            if (!$process.WaitForExit(120000)) { throw "Tiempo agotado para instalar $file" }
+            if ($process.ExitCode -ne 0) { throw "Falló $file con código $($process.ExitCode)" }
+          }
+          function Check-Agent($version) {
+            (Get-Service RemoteDevice).WaitForStatus('Running', [TimeSpan]::FromSeconds(35))
+            $service = Get-CimInstance Win32_Service -Filter "Name='RemoteDevice'"
+            if ($service.StartName -ne 'LocalSystem' -or $service.StartMode -ne 'Auto') { throw 'Identidad o inicio incorrectos del servicio' }
+            $install = Get-ItemPropertyValue 'HKLM:/Software/RemoteDevice' InstallDir
+            $exe = Join-Path $install 'remote-device.exe'
+            $regVersion = Get-ItemPropertyValue 'HKLM:/Software/Microsoft/Windows/CurrentVersion/Uninstall/RemoteDevice' DisplayVersion
+            if ($regVersion -ne $version -or !(Test-Path $exe)) { throw "Registro o instalación incorrectos de Remote Device $version" }
+            if ($version -eq '0.3.10' -and (Get-Item $exe).VersionInfo.FileVersionRaw.ToString(3) -ne $version) { throw 'Versión de archivo de Remote Device incorrecta' }
+            $acl = Get-Acl $statePath
+            if (!$acl.AreAccessRulesProtected) { throw 'La carpeta del agente hereda permisos' }
+            foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+              if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')) { throw 'Permiso inesperado en los datos del agente' }
+            }
+          }
+          function Check-Viewer($version) {
+            $info = (Get-Item $viewer).VersionInfo
+            if ($info.ProductName -ne 'Remote Server' -or $info.ProductVersionRaw.ToString(3) -ne $version) { throw "Producto o versión incorrectos de Remote Server $version" }
+            $program = Start-Process $viewer -ArgumentList '--remote-debugging-port=19288','--remote-debugging-address=127.0.0.1' -PassThru
+            try {
+              $page = $null
+              for ($i=0; $i -lt 45 -and !$page; $i++) {
+                Start-Sleep 1
+                try {
+                  $pages = Invoke-RestMethod 'http://127.0.0.1:19288/json/list' -TimeoutSec 3
+                  $page = @($pages | Where-Object { $_.type -eq 'page' -and $_.url -like 'remote://app/*' -and $_.title -like '*Remote*' })[0]
+                } catch { continue }
+              }
+              if (!$page) { throw 'El visor instalado no abrió su pantalla' }
+              $js = @'
+          (async () => {
+            const waitFor = async (test) => {
+              for (let i=0; i<80; i++) {
+                const value=test();
+                if (value) return value;
+                await new Promise(resolve => setTimeout(resolve, 250));
+              }
+              throw Error('No apareció el elemento esperado');
+            };
+            await waitFor(() => document.querySelector('[data-testid="login-screen"]'));
+            if (VERSION_ACTUAL) {
+              const button = await waitFor(() => document.querySelector('[data-testid="settings-check-updates"]'));
+              button.click();
+              await waitFor(() => document.querySelector('[data-testid="settings-update-status"][data-phase="current"]'));
+            }
+            return 'ok';
+          })()
+          '@
+              $js = $js.Replace('VERSION_ACTUAL', $(if ($version -eq '0.3.10') {'true'} else {'false'}))
+              $socket = [Net.WebSockets.ClientWebSocket]::new()
+              $timeout = [Threading.CancellationTokenSource]::new(35000)
+              try {
+                $socket.ConnectAsync([Uri]$page.webSocketDebuggerUrl,$timeout.Token).GetAwaiter().GetResult()
+                $msg = @{id=1;method='Runtime.evaluate';params=@{expression=$js;awaitPromise=$true;returnByValue=$true}} | ConvertTo-Json -Compress
+                $out = [ArraySegment[byte]]::new([Text.Encoding]::UTF8.GetBytes($msg))
+                $socket.SendAsync($out,[Net.WebSockets.WebSocketMessageType]::Text,$true,$timeout.Token).GetAwaiter().GetResult()
+                $buffer = [ArraySegment[byte]]::new([byte[]]::new(65536))
+                do {
+                  $message = [IO.MemoryStream]::new()
+                  do {
+                    $part = $socket.ReceiveAsync($buffer,$timeout.Token).GetAwaiter().GetResult()
+                    $message.Write($buffer.Array,0,$part.Count)
+                  } until ($part.EndOfMessage)
+                  $answer = [Text.Encoding]::UTF8.GetString($message.ToArray()) | ConvertFrom-Json
+                  $message.Dispose()
+                } until ($answer.id -eq 1)
+                if ($answer.result.result.value -ne 'ok') { throw "Fallo en la pantalla de ingreso o su actualizador: $($answer.result.exceptionDetails.exception.description)" }
+              } finally { $socket.Dispose(); $timeout.Dispose() }
+              Write-Host "Remote Server $version abrió la pantalla de ingreso y pasó la comprobación."
+            } finally {
+              Get-Process -Name 'Remote Server' -ErrorAction SilentlyContinue | Stop-Process -Force
+            }
+          }
+          $target = if ($env:RECORRIDO -eq 'actualizar') { @('old','new') } else { @('new') }
+          foreach ($step in $target) {
+            $version = if ($step -eq 'old') { '0.3.9' } else { '0.3.10' }
+            $upgrading = $step -eq 'new' -and $env:RECORRIDO -eq 'actualizar'
+            $options = if ($upgrading) { '/S /UPDATE' } else { '/S' }
+            Install-Checked "$root/$step/Remote-Device-windows-x64-setup.exe" $options
+            Check-Agent $version
+            Install-Checked "$root/$step/Remote-Server-windows-x64-setup.exe" "/S /currentuser /D=$viewerRoot"
+            Check-Viewer $version
+            if ($step -eq 'old') {
+              [IO.Directory]::CreateDirectory((Split-Path $profileFile)) | Out-Null
+              [IO.File]::WriteAllText($profileFile, '{"username":"prueba-local","serverUrl":"http://127.0.0.1:19289"}')
+              [IO.File]::WriteAllText($marker, 'datos-de-prueba-sin-credenciales')
+              $owner = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+              $markerAcl = Get-Acl $marker
+              $markerAcl.SetOwner($owner)
+              Set-Acl $marker $markerAcl
+              $before = (Get-FileHash $profileFile).Hash
+            }
+            if ($upgrading -and ((Get-FileHash $profileFile).Hash -ne $before -or [IO.File]::ReadAllText($marker) -ne 'datos-de-prueba-sin-credenciales')) {
+              throw 'La actualización no conservó los datos de prueba'
+            }
+          }
+          Stop-Process -Id $http.Id -ErrorAction SilentlyContinue
+          Write-Host "Recorrido $env:RECORRIDO completado."
