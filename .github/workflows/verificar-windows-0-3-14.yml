@@ -28,8 +28,8 @@ jobs:
           gh release download "$new" --repo "$REPO" --pattern 'latest.json*' --dir packages/new
           cd packages
           cat > hashes.sha256 <<'HASHES'
-          5492ee76c0aac0b9f81fb603877248a73b3e820b55320360f456a70736bd8293  old/Remote-Device-windows-x64-setup.exe
-          c8c9eddae49585f0ed58a6dadaf5ba026bc6c6164898cb1d39434a24b30a4a7c  old/Remote-Server-windows-x64-setup.exe
+          a6fd861b7e53cc8e6700ffe40e82e26a5c0d851d0de067ae3bb176ca34e2ba8e  old/Remote-Device-windows-x64-setup.exe
+          c06854045f00a09fbbee8daf278911c38a81f7877c2439b1285ca9cceb78ebf6  old/Remote-Server-windows-x64-setup.exe
           HASHES
           node <<'NODE' >> hashes.sha256
           const fs = require('node:fs');
